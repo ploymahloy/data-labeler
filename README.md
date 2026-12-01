@@ -2,6 +2,34 @@
 
 A cloud-native image annotation platform designed for distributed teams, featuring concurrency-safe task allocation, independent review workflows, and automated infrastructure deployment.
 
+## Workflow Demos (1 Annotator, 1 Reviewer)
+
+#### Labeling Workflow (Annotator)
+![Labeling Workflow](docs/workflows/labeling_workflow.gif)
+
+#### Reviewing Workflow (Reviewer)
+![Review Workflow](docs/workflows/review_workflow.gif)
+
+#### Rework Workflow (Annotator)
+![Rework Workflow](docs/workflows/rework_workflow.gif)
+
+#### Acceptance Workflow (Reviewer)
+![Acceptance Workflow](docs/workflows/acceptance_workflow.gif)
+
+### Image lifecycle
+
+```
+uploading -> pending -> in_progress -> submitted -> in_review -> accepted
+                 ^           |  ^                      |
+                 | release   |  +---- rework <---------+ (rejected, reason required)
+                 +-----------+                         
+                 escalated: after 3 rejections, goes to the admin queue (/requeue)
+```
+
+Rework is reserved for the original annotator for 24 h, then open to any labeler who has not reviewed that image. Skipping returns an image to the pool and the skipper never gets it again. Export (COCO JSON) includes only accepted images unless `include_unreviewed=true`.
+
+Roles come from the Cognito groups `admin`, `labeler`, `reviewer`. `admin` implies all roles but is held to the same different-user rule.
+
 ## Engineering Highlights
 
 - **Concurrency control:** PostgreSQL-backed leases and atomic task claiming prevent multiple annotators from working on the same image.
@@ -22,22 +50,7 @@ A cloud-native image annotation platform designed for distributed teams, featuri
 | Safe retries on flaky links | Annotation saves are idempotent bulk upserts with client-generated UUIDs. |
 | Global performance | Browsers upload straight to S3 over presigned URLs (optional Transfer Acceleration). The SPA and images are served by CloudFront from edge locations. |
 
-### Image lifecycle
-
-```
-uploading -> pending -> in_progress -> submitted -> in_review -> accepted
-                 ^           |  ^                      |
-                 | release   |  +---- rework <---------+ (rejected, reason required)
-                 +-----------+                         
-                 escalated: after 3 rejections, goes to the admin queue (/requeue)
-```
-
-Rework is reserved for the original annotator for 24 h, then open to any labeler who has not reviewed that image. Skipping returns an image to the pool and the skipper never gets it again. Export (COCO JSON) includes only accepted images unless `include_unreviewed=true`.
-
-Roles come from the Cognito groups `admin`, `labeler`, `reviewer`. `admin` implies all roles but is held to the same different-user rule.
-
 ## Repository layout
-
 ```
 backend/            FastAPI app, Alembic migrations, pytest suite (real Postgres + moto S3)
 backend/loadtest/   Concurrency load test (hundreds of labelers and reviewers)
@@ -98,18 +111,20 @@ The backend suite covers concurrent claims (25 users, 20 claimants for 5 images)
 
 1. **Infrastructure**
    ```bash
-   cd infra/terraform
-   cp terraform.tfvars.example terraform.tfvars   # set cognito_domain_prefix, optional domain and github_repository
-   terraform init && terraform apply
+    cd infra/terraform
+    cp terraform.tfvars.example terraform.tfvars   # set cognito_domain_prefix, optional domain and github_repository
+    terraform init && terraform apply
    ```
-   Configure a remote state backend in `versions.tf` first for real use. This core stack creates the cluster and IAM roles but installs nothing inside the cluster, so the first apply does not depend on the cluster being reachable.
+
+    Configure a remote state backend in `versions.tf` first for real use. This core stack creates the cluster and IAM roles but installs nothing inside the cluster, so the first apply does not depend on the cluster being reachable.
 2. **Cluster add-ons (once, after step 1)**. A separate stack looks up the cluster and IAM roles by name, then installs the AWS Load Balancer Controller, External Secrets Operator, and the `ClusterSecretStore`:
    ```bash
-   cd infra/terraform/addons
-   terraform init && terraform apply     # uses the same name/environment/region variables as the core stack
-   aws eks update-kubeconfig --name $(cd .. && terraform output -raw cluster_name)
+    cd infra/terraform/addons
+    terraform init && terraform apply     # uses the same name/environment/region variables as the core stack
+    aws eks update-kubeconfig --name $(cd .. && terraform output -raw cluster_name)
    ```
-   Apply order is always core, then `addons`. Destroy in the reverse order.
+
+    Apply order is always core, then `addons`. Destroy in the reverse order.
 3. **Fill in the overlays** (`deploy/k8s/overlays/prod` and `overlays/staging`) from `terraform output`: IRSA role ARN, Cognito pool and client IDs, bucket, CloudFront domain and key id, secret name, ACM certificate, API hostname, and the ECR image name (`${name}-${environment}-backend`). Create a DNS record for each API host pointing at its ALB. Staging is a second, independent Terraform stack and state (`infra/terraform/staging.tfvars.example`).
 4. **GitHub Actions and promotion**. Every push to `main` that passes CI runs `deploy.yml`: it deploys **staging** (build and push the image, run the migration Job, roll out the API and reaper, sync the SPA, invalidate CloudFront), runs `scripts/smoke-test.sh`, and then waits for approval before doing the same for **production**. Rollouts that fail are undone automatically (`kubectl rollout undo`). Per-environment values (`AWS_DEPLOY_ROLE_ARN`, `EKS_CLUSTER_NAME`, `ECR_REPOSITORY`, `WEB_BUCKET`, ...) are variables on the GitHub *environments* `staging` and `production`, and the OIDC trust policy only accepts `repo:OWNER/NAME:environment:<name>`. The approval gate cannot be declared in a file: create the `production` environment under Settings, Environments and add **required reviewers**. See `docs/runbooks/rollback.md`.
 
